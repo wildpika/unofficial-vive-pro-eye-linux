@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <OutputType>Exe</OutputType>
+    <VrcftDir Condition="'$(VrcftDir)' == '' AND '$(VRCFT_DIR)' != ''">$(VRCFT_DIR)</VrcftDir>
+    <VrcftDir Condition="'$(VrcftDir)' == ''">$(HOME)/.local/share/Steam/steamapps/common/VRCFaceTracking</VrcftDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    <ProjectReference Include="../../VpeBridgeModule/VpeBridgeModule.csproj" />
+    <Reference Include="VRCFaceTracking.SDK">
+      <HintPath>$(VrcftDir)/VRCFaceTracking.SDK.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="VRCFaceTracking.Core">
+      <HintPath>$(VrcftDir)/VRCFaceTracking.Core.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Microsoft.Extensions.Logging.Abstractions">
+      <HintPath>$(VrcftDir)/Microsoft.Extensions.Logging.Abstractions.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

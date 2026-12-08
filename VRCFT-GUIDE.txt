@@ -1,0 +1,87 @@
+VIVE PRO EYE  /  VRCFaceTracking on Linux
+===========================================
+
+Use this with the native Linux VRCFaceTracking 6 app and the same SteamVR
+and Proton setup described in START-HERE.txt. Your HTC calibration is preserved.
+The module is prebuilt. No compiler, terminal administrator access or
+additional SDK download is needed.
+
+ONE TIME  /  INSTALL THE ADD-ON IN VRCFACETRACKING
+--------------------------------------------------
+1. If you already have the native Linux VRCFaceTracking 6 app, keep it.
+   Otherwise install VRCFaceTracking separately from Steam and open it.
+   https://store.steampowered.com/app/3329480/
+
+2. Stop the old eye sender with Ctrl+C. Extract the large file named
+   vive-pro-eye-linux-1.0.0-rc.1-x86_64.tar.gz into Downloads. Open the new
+   vive-pro-eye-linux folder. Keep everything together. Leave the
+   smaller VPE-VRCFT.zip inside it zipped.
+
+3. In VRCFaceTracking, open Module Registry. Choose Install from .zip
+   (also called Install Module from .zip) and select VPE-VRCFT.zip.
+   If your app already has version 2.0.0 of this exact module, skip
+   the import. If it refuses to replace an older version, remove only
+   the old VIVE Pro Eye Linux bridge in the app, then import again.
+
+4. Fully quit VRCFaceTracking, including its tray icon, and reopen it.
+   Use VIVE Pro Eye (Linux SRanipal bridge) as your only eye module.
+   Disable the Windows SRanipal eye module if present. A separate mouth
+   tracker can stay enabled. Check the log for VPE1 ready.
+
+The GUI import and Install-VRCFT.sh do the same job. Use just one.
+If the GUI has no ZIP option, quit VRCFT and open a terminal in the
+extracted folder. Run bash Install-VRCFT.sh and follow step 4.
+That script installs only the add-on. It backs up any previous copy
+of the VPE module and leaves other modules in place.
+
+EVERY TIME YOU PLAY
+-------------------
+1. Start SteamVR and put on the headset.
+2. Right-click inside the extracted vive-pro-eye-linux folder, choose Open in
+   Terminal and run
+
+   bash Start-VRCFT.sh
+
+3. If the module is already running, the launcher connects to it.
+   Otherwise it asks Steam to open VRCFaceTracking when a local Steam
+   installation is detected. If prompted, open the app yourself. The
+   launcher waits up to 45 seconds for the module to answer.
+   Look for VRCFaceTracking module connected, then VRCFT receiving.
+   The numbers are new samples since the last update. Move your eyes
+   and wink one eye at a time. Check the eye data in VRCFaceTracking.
+   Leave the terminal open. Ctrl+C stops the sender.
+
+4. Open VRChat and enable OSC. Use an avatar configured for VRCFaceTracking
+   and enable its eye tracking controls. Separate winks, pupil changes and
+   expressions depend on avatar support and VRCFT output settings.
+
+The new launcher sends per-eye data only to the local VRCFT module.
+VRCFaceTracking handles VRChat output. Do not start the direct sender
+at the same time. Start-Live-Test.sh is a separate OSC test.
+
+IF SOMETHING DOES NOT WORK
+--------------------------
+* No module response before startup means the app did not answer the
+  check. Check the module selection and restart VRCFT. Old module versions
+  cannot answer. Install the matching module from this folder.
+* Default installation is under ~/.config/VRCFaceTracking/CustomLibs
+  or the equivalent XDG_CONFIG_HOME location. The optional script prints
+  the exact path. Use the same Linux account for installation and play.
+* Port 9100 is local to this bridge. Close other receivers using it.
+  If you override VPE_VRCFT_PORT, both programs need the same setting.
+  Keep VRChat ports 9000 and 9001 separate.
+* If VRCFT receiving shows increasing counts but the avatar is still,
+  check VRCFT's output settings and the avatar's tracking parameters.
+* For support, send VPE-VRCFT.txt after the feed starts and the last
+  VPE1 status from the app. If the check itself fails, send the terminal
+  error. The report contains counts only.
+* To return to direct eye tracking, stop the sender, close VRCFT and run
+  bash Start-VRChat.sh.
+
+WHAT THE MODULE USES
+--------------------
+Each fresh frame can supply left and right gaze, openness, pupil diameter
+in millimeters, eye widening and squint. The module leaves mouth and brow
+tracking alone. It returns missing channels to neutral after half a second.
+The module uses a private binary format on localhost. No eye images are
+sent. The custom module is separate from the stock Windows SRanipal plugin.

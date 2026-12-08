@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Summarize only known flags and return codes from this profile and run."""
+import configparser
+import getpass
+import json
+from pathlib import Path
+import re
+import sys
+action, base, runner = sys.argv[1:]
+state = Path(base)
+drive = state / "compatdata/pfx/drive_c"
+profile = "steamuser" if runner == "proton" else getpass.getuser()
+root = drive / "users" / profile / "AppData/LocalLow/HTC Corporation"
+marker = state / "htc-log-start.json"
+logs = {name: root / "SR_logs" / (name + ".log") for name in
+        ("SR_Runtime", "EyeDeviceConfiguration", "EyeCameraModule", "ViveSR_Runtime")}
+for app in ("EyeEULA", "EyeCalibration"):
+    logs[app] = drive / "vpe-logs" / (app + ".log")
+
+def stat(p):
+    try:
+        st = p.stat()
+        return [st.st_ino, st.st_size, st.st_mtime_ns]
+    except OSError:
+        return [0, 0, 0]
+
+if action == 'begin':
+    marker.write_text(json.dumps({k:stat(p) for k,p in logs.items()}))
+    sys.exit()
+
+def number(path, section, key, flags=False):
+    cfg = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cfg.read(path, encoding="utf-8-sig")
+        v = cfg.get(section, key, fallback="?").strip()
+        if re.fullmatch(r"[01]" if flags else r"-?\d{1,6}", v):
+            return v
+    except (OSError, configparser.Error, UnicodeError):
+        pass
+    return "?"
+
+cfg = root / "SR_Config/SRanipalConfig.ini"
+print("HTC settings", *(k+"="+number(cfg,sec,k,True) for sec,k in [
+    ('UserConfig','ReadEULA'), ('UserConfig','AcceptEULA'), ('UserConfig','EnableEyeTracking'), ('CalibrationLog','EverCalibrated')]))
+print("HTC SDK", *(k+"="+number(drive/"vpe-htc.ini","htc",k) for k in ("grace","enumerate","urls","create","info")))
+patterns = {
+ "runtime_ready":r"SR_Runtime is ready",
+ "no_eye_feature":r"NOT has eye-tracking feature",
+ "config_failed":r"Eye device configuration load failed",
+ "headset_missing":r"can't find VIVE Pro in USB",
+ "enable_failed":r"enable eye feature failed",
+ "url_failed":r"enumerate local eye device url failed",
+ "url_ok":r"enumerate local eye device url success",
+ "device_failed":r"eye device create failed",
+ "device_ok":r"eye device create success",
+ "firmware_read":r"eye device firmware version:",
+ "opencl_warning":r"(?:fail|error|unavailable|unsupported).*OpenCL|OpenCL.*(?:fail|error|unavailable|unsupported)",
+ "vr_registry_missing":r"Init_PathRegistryNotFound|Init_PathRegistryNotWritable",
+ "vr_runtime_missing":r"Init_InstallationNotFound|Init_VRClientDLLNotFound|Init_FactoryNotFound",
+ "vr_headset_missing":r"Init_HmdNotFound|Init_HmdNotFoundPresenceFailed",
+ "vr_overlay_failed":r"Failed to initialize OpenVR VRApplication_Overlay",
+ "openvr_error":r"(?:failed|error|unable|could not|not found|not initialized).{0,80}(?:openvr|steamvr|vrclient)|(?:openvr|steamvr|vrclient).{0,80}(?:failed|error|unable|not found|not initialized)",
+ "graphics_error":r"(?:failed|unable).{0,60}(?:graphics|d3d|direct3d|vulkan)|(?:graphics|d3d|direct3d|vulkan).{0,60}(?:failed|error)",
+ "managed_error":r"(?:DllNotFound|NullReference|FileNotFound|EntryPointNotFound|TypeLoad)Exception",
+ "config_write_error":r"Write config value exception caught|Write config value:[^\r\n]*Result:\s*False",
+ "consent_saved":r"Write config value:[^\r\n]*Key=AcceptEULA,\s*Value=1\]\s*-> Result:\s*True",
+ "dashboard_abort":r"EyeCalibration is aborted because dashboard is activated",
+ "openvr_ready":r"OpenVR (?:initialized successfully|already initialized)",
+ "unsupported_hmd":r"Current HMD do not support eye tracking",
+ "position_done":r"Finished the HMD position setting",
+ "ipd_done":r"Finished the IPD setting",
+ "calibration_start":r"Calibration is going to start",
+ "calibration_running":r"Calibration is running",
+ "calibration_end":r"Calibration finished, show calibration result",
+ "calibration_failed":r"CalibrationSuccess = false",
+ "accepted":r"EULA accepted\.",
+ "calibrated":r"CalibrationSuccess = true",
+}
+try:
+    start=json.loads(marker.read_text())
+except (ValueError,OSError):
+    sys.exit()
+for name,path in logs.items():
+    now=stat(path)
+    old=start.get(name,[0,0,0])
+    if not now[1] or now==old:
+        continue
+    offset=old[1] if old[0]==now[0] and old[1]<now[1] and not name.startswith(("EyeEULA","EyeCalibration")) else 0
+    try:
+        with path.open('rb') as f:
+            f.seek(max(offset,now[1]-524288))
+            text=f.read(524288).decode('utf-8','replace')
+    except OSError:
+        continue
+    # HTC logs a copy attempt separately from OpenCL device discovery.
+    copy_warning=r"Fail to copy openCL library as expected\.?"
+    flags=[]
+    if re.search(copy_warning,text,re.I):
+        flags.append("opencl_copy_warning")
+        text=re.sub(copy_warning,"",text,flags=re.I)
+    flags.extend(key for key,regex in patterns.items() if re.search(regex,text,re.I))
+    for key,regex in [('eye_error',r'eyechip error:\s*(-?\d{1,6})\b'),('find_result',r'Searching EyeTracker with result:\s*(-?\d{1,6})\b')]:
+        matches=re.findall(regex,text,re.I)
+        if matches: flags.append(key+'='+matches[-1])
+    if name=="EyeCalibration":
+        initial=re.findall(r"\[SRanipal\]\s*Initial Eye\s*:\s*([^\r\n]{1,80})",text,re.I)
+        if initial:
+            code=initial[-1].strip()
+            if re.fullmatch(r"-?\d{1,8}",code) or code in (
+                "RUNTIME_NOT_FOUND NOT_INITIAL FAILED WORK INVALID_INPUT FILE_NOT_FOUND DATA_NOT_FOUND "
+                "UNDEFINED INITIAL_FAILED NOT_IMPLEMENTED NULL_POINTER OVER_MAX_LENGTH FILE_INVALID "
+                "UNINSTALL_STEAM MEMCPY_FAIL NOT_MATCH NODE_NOT_EXIST UNKONW_MODULE MODULE_FULL UNKNOW_TYPE "
+                "INVALID_MODULE INVALID_TYPE MEMORY_NOT_ENOUGH BUSY NOT_SUPPORTED INVALID_VALUE COMING_SOON "
+                "INVALID_CHANGE TIMEOUT DEVICE_NOT_FOUND INVALID_DEVICE NOT_AUTHORIZED ALREADY INTERNAL "
+                "CONNECTION_FAILED ALLOCATION_FAILED OPERATION_FAILED NOT_AVAILABLE CALLBACK_IN_PROGRESS "
+                "SERVICE_NOT_FOUND DISABLED_BY_USER EULA_NOT_ACCEPT RUNTIME_NO_RESPONSE OPENCL_NOT_SUPPORT "
+                "NOT_SUPPORT_EYE_TRACKING").split():
+                flags.append("initial="+code)
+            else:
+                flags.append("initial_unclassified")
+    if name in ("EyeEULA","EyeCalibration"):
+        for symbol in re.findall(r'Failed to initialize OpenVR[^:\r\n]*:\s*((?:VRInitError_)?(?:Init|IPC|Driver|Compositor|VendorSpecific)_[A-Za-z0-9_]{1,70})\b',text):
+            if symbol not in flags: flags.append(symbol)
+    print(name, " ".join(flags) or "log_present")

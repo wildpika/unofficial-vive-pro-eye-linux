@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Count GPUs visible to the native ICD, without querying device identifiers."""
+from ctypes import CDLL, POINTER, byref, c_uint, c_int, c_void_p, c_uint64
+import os,sys
+if sys.argv[1]=='1':
+    os.environ.setdefault("RUSTICL_ENABLE","radeonsi")
+try:
+    cl=CDLL("libOpenCL.so.1")
+    platforms=cl.clGetPlatformIDs
+    devices=cl.clGetDeviceIDs
+except (AttributeError,OSError):
+    print("LinuxOpenCL loader=0")
+    sys.exit(0)
+platforms.argtypes=[c_uint,POINTER(c_void_p),POINTER(c_uint)]
+devices.argtypes=[c_void_p,c_uint64,c_uint,POINTER(c_void_p),POINTER(c_uint)]
+platforms.restype=devices.restype=c_int
+arr=(c_void_p*32)()
+n=c_uint()
+rc=platforms(len(arr),arr,byref(n))
+gpus=0
+if rc==0:
+    for i in range(min(len(arr),n.value)):
+        count=c_uint()
+        if devices(arr[i],4,0,None,byref(count))==0:
+            gpus+=count.value
+print(f'LinuxOpenCL rc={rc} platforms={n.value} gpu={gpus}')

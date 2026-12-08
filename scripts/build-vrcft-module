@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Build the Linux-native VRCFaceTracking module for the VIVE Pro Eye bridge.
+set -euo pipefail
+umask 077
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+find_dotnet() {
+    local candidate
+    for candidate in "${DOTNET:-}" \
+                     "$HOME/.local/share/vpe-toolchain/dotnet/dotnet" \
+                     "$(command -v dotnet 2>/dev/null || true)"; do
+        [[ -n $candidate && -x $candidate ]] || continue
+        "$candidate" --list-sdks 2>/dev/null | grep -q '^10\.' && {
+            printf '%s\n' "$candidate"
+            return 0
+        }
+    done
+    return 1
+}
+
+find_vrcft() {
+    local candidate
+    for candidate in \
+        "$HOME/.local/share/Steam/steamapps/common/VRCFaceTracking" \
+        "$HOME/.steam/steam/steamapps/common/VRCFaceTracking" \
+        "$HOME/.steam/root/steamapps/common/VRCFaceTracking"; do
+        [[ -f $candidate/VRCFaceTracking.Core.dll ]] && {
+            printf '%s\n' "$candidate"
+            return 0
+        }
+    done
+    return 1
+}
+
+dotnet=$(find_dotnet) || die 'No .NET 10 SDK found. Install dotnet-sdk or set DOTNET to a dotnet executable.'
+vrcft=${VRCFT_DIR:-$(find_vrcft)} || die 'VRCFaceTracking install not found. Set VRCFT_DIR to its folder.'
+[[ -f $vrcft/VRCFaceTracking.Core.dll && -f $vrcft/VRCFaceTracking.SDK.dll ]] ||
+    die "VRCFT_DIR is missing VRCFaceTracking.Core.dll or VRCFaceTracking.SDK.dll: $vrcft"
+
+export DOTNET_ROOT=$(dirname -- "$dotnet")
+export DOTNET_CLI_TELEMETRY_OPTOUT=1
+export DOTNET_NOLOGO=1
+
+mkdir -p -- "$project/vrcft/build"
+"$dotnet" build "$project/vrcft/VpeBridgeModule/VpeBridgeModule.csproj" \
+    -c Release -p:DebugType=None -o "$project/vrcft/build" -p:VrcftDir="$vrcft"
+
+[[ -f $project/vrcft/build/VpeBridgeModule.dll ]] ||
+    die 'Build finished without VpeBridgeModule.dll.'
+printf 'Built %s\n' "$project/vrcft/build/VpeBridgeModule.dll"

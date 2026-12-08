@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Verify the real sender on a private localhost port, saving counts only."""
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+osc = runpy.run_path(str(HERE/'osc-listen'))
+STAGE = re.compile(r'Client stage=(loading|initializing|initial|reading|first_gaze|releasing|release|done) rc=(-?\d{1,10})')
+FRAMES = re.compile(r'Frames fresh=(\d{1,10}) flagged=(\d{1,10}) gaze=(\d{1,10}) lids=(\d{1,10}) read=(-?\d{1,10})')
+
+VALID = re.compile(r'Valid left_gaze=\d{1,10} right_gaze=\d{1,10} left_lids=\d{1,10} right_lids=\d{1,10} flagged_gaze=\d{1,10} flagged_lids=\d{1,10}')
+
+def status(path):
+    events, last, valid = [], None, None
+    try:
+        with path.open('rb') as f:
+            data=f.read(32768)
+    except OSError:
+        return [], None, None
+    for line in data.decode('ascii','replace').split('\n')[:-1]:
+        line=line.rstrip('\r')
+        if STAGE.fullmatch(line): events.append(line)
+        if FRAMES.fullmatch(line): last=line
+        if VALID.fullmatch(line): valid=line
+    return events, last, valid
+
+class Receiver:
+    def __init__(self):
+        self.gaze=self.lids=self.invalid=self.blinks=0
+        self.open_seen=self.closed_seen=False
+        self.low=[1.,1.]
+        self.high=[-1.,-1.]
+
+    def accept(self,packet):
+        try:
+            address,v=osc['decode'](packet)
+        except (ValueError,struct.error):
+            self.invalid+=1
+            return
+        if address==osc['GAZE']:
+            self.gaze+=1
+            for i in range(2):
+                value=(v[i]+v[i+3])/2
+                self.low[i]=min(self.low[i],value)
+                self.high[i]=max(self.high[i],value)
+        else:
+            self.lids+=1
+            if v[0]<=.30:
+                if self.closed_seen: self.blinks+=1
+                self.open_seen=True
+                self.closed_seen=False
+            elif v[0]>=.65 and self.open_seen:
+                self.closed_seen=True
+
+    def summary(self):
+        # Coarse movement hints, not measurements of calibration accuracy.
+        x,y=[int(hi-lo>=.10) for lo,hi in zip(self.low,self.high)]
+        return (f'Local OSC gaze={self.gaze} lids={self.lids} invalid={self.invalid} '
+                f'horizontal_change={x} vertical_change={y} blink_cycles={self.blinks}')
+
+def outcome(events,last,rx):
+    m=FRAMES.fullmatch(last or '')
+    if not m or not events or events[-1]!='Client stage=done rc=0': return False
+    return ('Client stage=initial rc=0' in events and 'Client stage=release rc=0' in events
+            and int(m[1])>=2 and int(m[3])>=2 and rx.gaze>=2 and not rx.invalid)
+
+def save(path,data):
+    temp=path.with_name(path.name+'.tmp')
+    temp.write_text(data,encoding='utf-8')
+    temp.replace(path)
+
+def stop(proc):
+    if proc.poll() is not None: return
+    try:
+        os.killpg(proc.pid,signal.SIGTERM)
+        try: proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid,signal.SIGKILL)
+            proc.wait(timeout=2)
+    except ProcessLookupError:
+        pass
+
+def run(state,report,summary,timeout=80):
+    raw=state/'compatdata/pfx/drive_c/vpe-logs/live.txt'
+    raw.parent.mkdir(parents=True,exist_ok=True)
+    raw.unlink(missing_ok=True)
+    base=summary.read_text(encoding='utf-8')
+    rx=Receiver()
+    start=time.monotonic()
+    def update(label):
+        events,last,valid=status(raw)
+        lines=[f'Live check {label} elapsed={int(time.monotonic()-start)}s',*events]
+        if last: lines.append(last)
+        if valid: lines.append(valid)
+        lines.append(rx.summary())
+        data='\n'.join(lines)+'\n'
+        save(report,data)
+        save(summary,base+data)
+        return events,last
+    update('starting')
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.bind(('127.0.0.1',0))
+        port=sock.getsockname()[1]
+        if port in (9000,9100) or port<1024:
+            update('port_unavailable')
+            return 1
+        sock.settimeout(.12)
+        proc=subprocess.Popen(['bash',str(HERE/'vpe'),'osc','--verify',str(port)],
+            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        try:
+            next_update=start
+            done_at=None
+            while True:
+                now=time.monotonic()
+                if now>=next_update:
+                    events,last=update('running')
+                    if events and events[-1].startswith('Client stage=done ') and done_at is None:
+                        done_at=now
+                    if not rx.gaze and last:
+                        m=FRAMES.fullmatch(last)
+                        if m and int(m[1])>0:
+                            print('HTC frames arriving. Waiting for valid gaze from both eyes.',flush=True)
+                    print(f'{int(now-start)}s  Gaze packets {rx.gaze}  Eyelid packets {rx.lids}',flush=True)
+                    next_update=now+1
+                if now-start>=timeout:
+                    update('timed_out')
+                    return 1
+                if done_at is not None and now-done_at>3:
+                    label='client_finished_launcher_active'
+                    break
+                try:
+                    packet,_=sock.recvfrom(1024)
+                    rx.accept(packet)
+                except socket.timeout:
+                    if proc.poll() is not None:
+                        label=f'process_exit={proc.returncode}'
+                        break
+            events,last=update(label)
+            return 0 if outcome(events,last,rx) else 1
+        except KeyboardInterrupt:
+            update('interrupted')
+            return 130
+        finally:
+            stop(proc)
+
+if __name__=='__main__':
+    def interrupt(sig,frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,interrupt)
+    signal.signal(signal.SIGHUP,interrupt)
+    sys.exit(run(*map(Path,sys.argv[1:])))

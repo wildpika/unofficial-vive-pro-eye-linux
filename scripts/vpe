@@ -1,0 +1,445 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+state=${VPE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/vive-pro-eye-compat}
+[[ $state == /* ]] || { printf 'VPE_STATE_DIR must be absolute.\n' >&2; exit 1; }
+prefix="$state/compatdata/pfx"
+runtime="$prefix/drive_c/Program Files/VIVE/SRanipal"
+client="$runtime/tools/eye_calibration/EyeCalibration_Data/Plugins"
+tobii="$prefix/drive_c/Program Files (x86)/Tobii/Tobii VRU02 Runtime"
+stream="$runtime/eye_camera_device/vive_pro_eye"
+stream_sha=480be64f6c8837efbe3f302db336de64d51f8084c280af96d7e509dd2911bfc9
+shim=winusb.dll
+if [[ ${VPE_DISCOVERY:-0} == 1 ]]; then
+    [[ ( -z ${VPE_PROTON:-} && $state == */vive-pro-eye-wine-test ) || ( -n ${VPE_PROTON:-} && $state == */vive-pro-eye-proton-test ) ]] ||
+        { echo 'Use the supplied launcher for this profile.' >&2; exit 1; }
+    shim=winusb-discovery.dll
+    export WINEPATH='C:\Program Files\VIVE\SRanipal\eye_camera_device\vive_pro_eye'
+fi
+service='Tobii VRU02 Runtime'
+service_exe='C:\Program Files (x86)\Tobii\Tobii VRU02 Runtime\platform_runtime_VR4U2P2_service.exe'
+htc_exe='C:\Program Files\VIVE\SRanipal\sr_runtime.exe'
+htc_directory='C:\Program Files\VIVE'
+htc_key='Software\VIVE\SRWorks\SRanipal'
+override_key='HKCU\Software\Wine\AppDefaults\platform_runtime_VR4U2P2_service.exe\DllOverrides'
+installer_url='https://dl.vive.com/SRSDK/runtime/VIVE_SRanipalInstaller.msi'
+installer_sha='8ff4531efa52272a2096d89d52e3ef2881ced3ff0be0a71ecc9a2c3cf6b3bd22'
+tobii_sha='b7613220707e4daee56ba8a7e53297743d1ca44268ae8068dff11b57674068c9'
+service_sha='5e58c5a212367786cf71e1df796972e6c181ac8b9fa60068dab91bbff39368e1'
+runtime_sha='037cdd890ed02cc27f3358a77fdaa95d7eb111e6a65f379aaab3ad4743eb57b9'
+client_sha='58aaa3ba3e3c3501af79cf80d2c0deed584a7927742beac3a78511b8c328e83e'
+
+usage() {
+    cat <<'HELP'
+Usage: bash scripts/vpe COMMAND
+  prepare [installer.msi]  Extract the supported HTC package into a private prefix.
+  probe                   Check Linux-to-Wine EyeChip enumeration and descriptors.
+  hid                     Inspect HTC control HID visibility in Wine or Proton.
+  status                  Check Linux device access and the current HTC session.
+  run                     Start the original Tobii service and HTC tray runtime.
+  service                 Start only the Tobii service for the Wine test (5 minutes).
+  stream                  Check the live Tobii connection in the Wine test.
+  osc                     Send original SRanipal gaze/openness to loopback OSC.
+  exec EXE [ARG ...]       Launch a calibration tool in the same Wine/Proton prefix.
+
+Set VPE_PROTON to an absolute Proton launcher path for SteamVR calibration.
+VPE_WINE can select an alternate Wine runner when using plain Wine.
+HELP
+}
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+require() { command -v "$1" >/dev/null || die "Missing command: $1"; }
+require_build() {
+    [[ -x "$project/build/usb-bridge" && -f "$project/build/winusb.dll" &&
+       -f "$project/build/vpe-probe.exe" && -f "$project/build/vpe-osc.exe" ]] ||
+        die 'Run make from the project directory first.'
+}
+
+engine_environment() {
+    mkdir -p -- "$state/compatdata"
+    export WINEPREFIX="$prefix"
+    if [[ -n ${VPE_PROTON:-} ]]; then
+        [[ $VPE_PROTON = /* && -f $VPE_PROTON && -x $VPE_PROTON ]] || die 'VPE_PROTON must name an absolute Proton launcher path.'
+        export STEAM_COMPAT_DATA_PATH="$state/compatdata"
+        export STEAM_COMPAT_CLIENT_INSTALL_PATH="${VPE_STEAM_DIR:-$HOME/.steam/steam}"
+        [[ $STEAM_COMPAT_CLIENT_INSTALL_PATH == /* && -d $STEAM_COMPAT_CLIENT_INSTALL_PATH ]] ||
+            die 'Set VPE_STEAM_DIR to the absolute native Steam installation directory.'
+        case ${PROTON_DISABLE_HIDRAW:-} in
+            1|*0x0[bB][bB]4/0x0309*) die 'PROTON_DISABLE_HIDRAW blocks the Vive Pro Eye control interface.' ;;
+        esac
+        case ${PROTON_ENABLE_HIDRAW:-} in
+            1|*0x0[bB][bB]4/0x0309*) ;;
+            *) export PROTON_ENABLE_HIDRAW="${PROTON_ENABLE_HIDRAW:+$PROTON_ENABLE_HIDRAW,}0x0bb4/0x0309" ;;
+        esac
+    fi
+}
+
+engine() {
+    engine_environment
+    if [[ -n ${VPE_PROTON:-} ]]; then
+        case $1 in
+            */sr_runtime.exe|*/vpe-environment.exe)
+                if [[ ${VPE_HEADSET:-0} == 1 ]]; then
+                    python3 "$project/scripts/proton-opencl" "$VPE_PROTON" run "$1" 9>&-
+                else
+                    "$VPE_PROTON" run "$@" 9>&-
+                fi ;;
+            reg.exe|sc.exe|taskkill.exe) "$VPE_PROTON" runinprefix "$@" 9>&- ;;
+            *) "$VPE_PROTON" run "$@" 9>&- ;;
+        esac
+    else
+        "${VPE_WINE:-wine}" "$@" 9>&-
+    fi
+}
+
+compute_engine() {
+    if [[ $shim == winusb-discovery.dll && ${VPE_RUSTICL:-0} == 1 ]]; then
+        [[ $project != *[[:space:]:]* ]] || die 'Move the test folder to a path without spaces or colons for Rusticl.'
+        RUSTICL_ENABLE="${RUSTICL_ENABLE-radeonsi}" LD_PRELOAD="$project/build/libclplatformname.so${LD_PRELOAD:+:$LD_PRELOAD}" engine "$@"
+    else
+        engine "$@"
+    fi
+}
+
+environment_check() {
+    [[ ${VPE_HEADSET:-0} == 1 && $shim == winusb-discovery.dll ]] || die 'Use Start-Setup.sh.'
+    exec 9> "$state/bridge.lock"
+    flock -n 9 || die 'Stop the previous tracker before the environment check.'
+    require_prepared
+    verify_file "$runtime/tools/eye_eula/EyeEULA_Data/Plugins/openvr_api.dll" 0207fc8cec590486f7b9f7f50d42479ffd834f360bf7eab535476ba9f675f8ac
+    mkdir -p -- "$prefix/drive_c/vpe-logs"
+    rm -f -- "$prefix/drive_c/vpe-logs/environment.txt"
+    export WINEDLLOVERRIDES='winemenubuilder.exe=d'
+    cd -- "$runtime"
+    compute_engine "$project/build/vpe-environment.exe"
+}
+
+verify_file() {
+    local file=$1 expected=$2 actual
+    [[ -f $file ]] || die "Missing file: $file"
+    actual=$(sha256sum < "$file")
+    [[ ${actual%% *} == "$expected" ]] || die "Unexpected SHA-256 for $file. This prototype targets HTC SRanipal 1.3.2.0."
+}
+
+prepare() {
+    [[ $# -le 1 ]] || die 'prepare takes at most one installer path.'
+    require_build
+    require msiextract
+    require sha256sum
+    require flock
+    mkdir -p -- "$state"
+    exec 9> "$state/bridge.lock"
+    flock -n 9 || die 'Stop the VPE launcher before updating its private prefix.'
+    local msi
+    # Keep the path available to EXIT after prepare returns.
+    staging=$(mktemp -d -- "$state/extract.XXXXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    msi=${1:-$staging/HTC-VIVE_SRanipalInstaller.msi}
+    if [[ $# == 0 && -f $state/prepared ]]; then
+        [[ $(<"$state/prepared") == "$installer_sha" ]] || die 'Unsupported staged runtime. Use a fresh VPE_STATE_DIR.'
+        # Upgrades only need the verified nested MSI and the new tools.
+        # Preserve HTC's per-user preferences and calibration.
+    elif [[ $# == 0 ]]; then
+        require curl
+        printf 'Downloading the official HTC installer.\n'
+        curl --proto '=https' --fail --silent --show-error --location --output "$msi" "$installer_url"
+        verify_file "$msi" "$installer_sha"
+    else
+        verify_file "$msi" "$installer_sha"
+    fi
+
+    if [[ ! -f $state/prepared ]]; then
+        [[ -f $state/staging-incomplete || ( ! -e $runtime && ! -e $tobii ) ]] ||
+            die 'Use a fresh VPE_STATE_DIR. The target already contains a runtime.'
+        msiextract -C "$staging" "$msi" > "$staging/htc-files.txt"
+        verify_file "$staging/SRanipal/DriverInstaller.msi" "$tobii_sha"
+        [[ -f $staging/SRanipal/sr_runtime.exe &&
+           -f $staging/SRanipal/tools/eye_calibration/EyeCalibration_Data/Plugins/SRanipal.dll ]] ||
+            die 'The official runtime files were not extracted.'
+        # HTC's tray runtime attempts to install this nested MSI on startup.
+        # Keep it outside its search path so the Wine MSI installer cannot
+        # remove and replace the manually registered Tobii service.
+        mv -f -- "$staging/SRanipal/DriverInstaller.msi" "$state/tobii-installer.msi"
+        touch -- "$state/staging-incomplete"
+        mkdir -p -- "$runtime" "$tobii"
+        cp -a -- "$staging/SRanipal/." "$runtime/"
+        # These spellings are the keys shipped in HTC's 1.3.2.0 config.
+        # Keep the EULA and calibration flags as supplied by HTC.
+        sed -i -E 's/^(Eanble(Runtime|Firmware)AutoUpdate)=1\r?$/\1=0/; s/^PortMaster=1000\r?$/PortMaster=18000/; s/^PortAlive=1001\r?$/PortAlive=18001/' \
+            "$runtime/SRanipalConfig.ini"
+    fi
+    verify_file "$runtime/sr_runtime.exe" "$runtime_sha"
+    verify_file "$client/SRanipal.dll" "$client_sha"
+    if [[ -f $runtime/DriverInstaller.msi ]]; then
+        verify_file "$runtime/DriverInstaller.msi" "$tobii_sha"
+        mv -f -- "$runtime/DriverInstaller.msi" "$state/tobii-installer.msi"
+    fi
+    verify_file "$state/tobii-installer.msi" "$tobii_sha"
+    mkdir -p -- "$staging/driver" "$tobii"
+    msiextract -C "$staging/driver" "$state/tobii-installer.msi" > "$staging/tobii-files.txt"
+    local extracted_tobii="$staging/driver/Program Files/Tobii/Tobii VRU02 Runtime"
+    verify_file "$extracted_tobii/platform_runtime_VR4U2P2_service.exe" "$service_sha"
+    cp -a -- "$extracted_tobii/." "$tobii/"
+    if [[ $shim == winusb-discovery.dll ]]; then
+        if [[ ! -f $stream/vpe_stream_real.dll ]]; then
+            verify_file "$stream/tobii_stream_engine.dll" "$stream_sha"
+            cp -- "$stream/tobii_stream_engine.dll" "$stream/vpe_stream_real.dll.tmp"
+            mv -f -- "$stream/vpe_stream_real.dll.tmp" "$stream/vpe_stream_real.dll"
+        fi
+        verify_file "$stream/vpe_stream_real.dll" "$stream_sha"
+        cp -- "$project/build/tobii_stream_engine.dll" "$stream/tobii_stream_engine.dll"
+        cp -- "$project/build/vpe-stream.exe" "$stream/vpe-stream.exe"
+    elif [[ -e $stream/vpe_stream_real.dll ]]; then
+        die 'This prefix belongs to the separate Wine test.'
+    fi
+    cp -- "$project/build/$shim" "$tobii/winusb.dll"
+    cp -- "$project/build/vpe-osc.exe" "$client/vpe-osc.exe"
+    printf '%s\n' "$installer_sha" > "$state/prepared"
+    rm -f -- "$state/staging-incomplete"
+    printf 'Original HTC and Tobii files staged in %s\n' "$prefix"
+}
+
+require_prepared() {
+    [[ -f $state/prepared && $(<"$state/prepared") == "$installer_sha" ]] || die 'Run prepare first.'
+    verify_file "$runtime/sr_runtime.exe" "$runtime_sha"
+    verify_file "$client/SRanipal.dll" "$client_sha"
+    verify_file "$tobii/platform_runtime_VR4U2P2_service.exe" "$service_sha"
+    if [[ $shim == winusb-discovery.dll ]]; then
+        verify_file "$stream/vpe_stream_real.dll" "$stream_sha"
+        cmp -s "$project/build/tobii_stream_engine.dll" "$stream/tobii_stream_engine.dll" &&
+            cmp -s "$project/build/vpe-stream.exe" "$stream/vpe-stream.exe" || die 'Please restart the Wine test.'
+    fi
+    # The USB protocol and the DLL must be upgraded together.
+    if ! cmp -s "$project/build/$shim" "$tobii/winusb.dll" ||
+       ! cmp -s "$project/build/vpe-osc.exe" "$client/vpe-osc.exe"; then
+        die 'Missing or outdated staged tools. Stop the runtime and run bash scripts/vpe prepare again.'
+    fi
+}
+
+start_helper() {
+    mkdir -p -- "$state/compatdata"
+    exec 9> "$state/bridge.lock"
+    flock -n 9 || die 'A VPE launcher already owns this state directory.'
+    rm -f -- "$state/session"
+    owns_state=1
+    ready_file=$(mktemp -- "$state/bridge-ready.XXXXXXXX")
+    export VPE_BRIDGE_TOKEN
+    VPE_BRIDGE_TOKEN=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
+    VPE_BRIDGE_TOKEN=$VPE_BRIDGE_TOKEN "$project/build/usb-bridge" 0 > "$ready_file" 9>&- &
+    helper_pid=$!
+    for ((attempt=0; attempt<100; attempt++)); do
+        if read -r message VPE_BRIDGE_PORT < "$ready_file" && [[ $message == READY && $VPE_BRIDGE_PORT =~ ^[0-9]+$ ]]; then
+            export VPE_BRIDGE_PORT
+            return
+        fi
+        kill -0 "$helper_pid" 2>/dev/null || die 'USB bridge exited before it bound its loopback socket.'
+        sleep .05
+    done
+    die 'USB bridge did not bind its loopback socket.'
+}
+
+cleanup() {
+    if [[ -n ${watch_pid:-} ]]; then
+        kill "$watch_pid" 2>/dev/null || true
+        wait "$watch_pid" 2>/dev/null || true
+    fi
+    if [[ ${owns_state:-0} == 1 ]]; then rm -f -- "$state/session" "$state/session.tmp"; fi
+    if [[ -n ${keeper_pid:-} ]]; then
+        rm -f -- "$prefix/drive_c/vpe-hold"
+        wait "$keeper_pid" 2>/dev/null || true
+    fi
+    if [[ -n ${runtime_pid:-} ]]; then
+        timeout 8s bash "$project/scripts/vpe" exec taskkill.exe /F /IM sr_runtime.exe 9>&- >/dev/null 2>&1 || true
+        kill "$runtime_pid" 2>/dev/null || true
+        wait "$runtime_pid" 2>/dev/null || true
+    fi
+    if [[ ${tobii_started:-0} == 1 ]]; then
+        timeout 10s bash "$project/scripts/vpe" exec sc.exe stop "$service" 9>&- >/dev/null 2>&1 || true
+        rm -f -- "$tobii/vpe-bridge.conf"
+        if [[ $shim == winusb-discovery.dll ]]; then rm -f -- "$prefix/drive_c/vpe-prp.ini"; fi
+    fi
+    if [[ -n ${helper_pid:-} ]]; then
+        kill "$helper_pid" 2>/dev/null || true
+        wait "$helper_pid" 2>/dev/null || true
+    fi
+    if [[ -n ${ready_file:-} ]]; then
+        rm -f -- "$ready_file"
+    fi
+}
+
+# A leftover PID file cannot make an idle prefix look ready. Also avoid
+# accidentally starting system Wine inside a running Proton prefix.
+require_session() {
+    local -a session
+    require flock
+    if [[ ! -f $state/session ]] || ! mapfile -t session < "$state/session" ||
+       [[ ! ${session[0]:-} =~ ^[1-9][0-9]*$ ]] || ! kill -0 "${session[0]}" 2>/dev/null ||
+       flock -n "$state/bridge.lock" true; then
+        die 'No active HTC session. Start bash scripts/vpe run and wait for HTC startup in that terminal.'
+    fi
+    [[ ${session[1]:-} == "${VPE_PROTON:-${VPE_WINE:-wine}}" ]] ||
+        die 'Use the same VPE_PROTON or VPE_WINE as the running HTC session.'
+}
+
+watch_startup() {
+    local log=$1 offset=$2 recent
+    for ((i=0; i<240; i++)); do
+        if [[ -r $log ]]; then
+            if (( $(stat -c %s "$log" 2>/dev/null || echo 0) < offset )); then offset=0; fi
+            recent=$(tail -c "+$((offset+1))" -- "$log" 2>/dev/null || true)
+            if [[ $recent == *'SR_Runtime is ready.'* ]]; then
+                if [[ $recent == *'NOT has eye-tracking feature'* ]]; then
+                    printf 'HTC did not detect eye tracking. Check bash scripts/vpe status and bash scripts/vpe hid.\n' >&2
+                fi
+                break
+            fi
+        fi
+        sleep .25
+    done
+    # Allow diagnostics if HTC rotates or stops writing its log.
+    printf '%s\n%s\n' "$$" "${VPE_PROTON:-${VPE_WINE:-wine}}" > "$state/session.tmp"
+    mv -f -- "$state/session.tmp" "$state/session"
+    if ((i < 240)); then
+        printf 'HTC runtime ready. Headset, consent and live tracking still need verification.\n'
+    else
+        printf 'HTC startup unconfirmed after 60s. Check %s before calibration.\n' "$log" >&2
+    fi
+}
+
+probe() {
+    require_build
+    require flock
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    start_helper
+    export WINEDLLOVERRIDES='winusb=n,b;winemenubuilder.exe=d'
+    engine "$project/build/vpe-probe.exe"
+}
+
+run() {
+    require_build
+    require_prepared
+    require flock
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    start_helper
+    if [[ ${VPE_HEADSET:-0} == 1 ]]; then python3 "$project/scripts/htc-report" begin "$state" "${VPE_PROTON:+proton}"; fi
+    # The Windows service always gets its credentials from its private file.
+    # Do not leak a previous session's environment into the Wine service manager.
+    export -n VPE_BRIDGE_PORT VPE_BRIDGE_TOKEN
+    export WINEDLLOVERRIDES='winemenubuilder.exe=d'
+    engine_environment
+    if [[ -n ${VPE_PROTON:-} ]]; then
+        "$VPE_PROTON" getcompatpath "$project" 9>&- >/dev/null
+    fi
+    engine reg.exe add "$override_key" /v winusb /t REG_SZ /d 'native,builtin' /f
+    local key hive
+    for hive in HKCU HKLM; do
+        key="${hive}\\${htc_key}"
+        # Plain Wine may launch 32-bit reg.exe. HTC and its client are x64.
+        engine reg.exe add "$key" /v ModuleFileName /t REG_SZ /d "$htc_exe" /f /reg:64
+        engine reg.exe add "$key" /v VIVE_INSTALL_PATH /t REG_SZ /d "$htc_directory" /f /reg:64
+        engine reg.exe add "$key" /v VERSION /t REG_SZ /d 1.3.02000 /f /reg:64
+        engine reg.exe add "$key" /v JoinBeta /t REG_SZ /d false /f /reg:64
+        # HTC publishes its selected loopback ports to HKCU during startup.
+        engine reg.exe add "$key" /v PortMaster /t REG_SZ /d 18000 /f /reg:64
+        engine reg.exe add "$key" /v PortAlive /t REG_SZ /d 18001 /f /reg:64
+    done
+    if ! engine sc.exe query "$service" >/dev/null 2>&1; then
+        engine sc.exe create "$service" binPath= "\"$service_exe\"" start= demand
+    fi
+    printf '%s\n%s\n%s\n' "$VPE_BRIDGE_PORT" "$VPE_BRIDGE_TOKEN" "${VPE_TRACE:-0}" > "$ready_file"
+    mv -f -- "$ready_file" "$tobii/vpe-bridge.conf"
+    ready_file=
+    if [[ $shim == winusb-discovery.dll ]]; then rm -f -- "$prefix/drive_c/vpe-prp.ini"; fi
+    if [[ $command == service ]]; then
+        touch "$prefix/drive_c/vpe-hold"
+        engine "$stream/vpe-stream.exe" --hold &
+        keeper_pid=$!
+    fi
+    if [[ $shim == winusb-discovery.dll ]]; then rm -f -- "$prefix/drive_c/vpe-htc.ini"; fi
+    tobii_started=1
+    engine sc.exe start "$service"
+    if [[ $command == service ]]; then
+        printf 'Waiting up to 30 seconds for a service endpoint without HTC.\n'
+        for ((i=0;i<120;i++)); do
+            [[ ! -s $prefix/drive_c/vpe-prp.ini ]] || break
+            kill -0 "$keeper_pid" || die 'Wine exited.'
+            sleep .25
+        done
+        printf '%s\n%s\n' "$$" "${VPE_WINE:-wine}" > "$state/session.tmp"
+        mv -f -- "$state/session.tmp" "$state/session"
+        wait -n "$keeper_pid" "$helper_pid"
+        return
+    fi
+    cd -- "$runtime"
+    local user log offset finished rc=0
+    user=$(id -un)
+    if [[ -n ${VPE_PROTON:-} ]]; then user=steamuser; fi
+    log="$prefix/drive_c/users/$user/AppData/LocalLow/HTC Corporation/SR_logs/SR_Runtime.log"
+    offset=$(stat -c %s "$log" 2>/dev/null || echo 0)
+    printf 'Tobii service started. Waiting for HTC runtime startup...\n'
+    compute_engine "$runtime/sr_runtime.exe" &
+    runtime_pid=$!
+    watch_startup "$log" "$offset" 9>&- &
+    watch_pid=$!
+    wait -n -p finished "$runtime_pid" "$helper_pid" "$watch_pid" || rc=$?
+    if [[ $finished == "$watch_pid" ]]; then
+        watch_pid=
+        if ((rc != 0)); then die 'HTC startup monitor exited unexpectedly.'; fi
+        wait -n -p finished "$runtime_pid" "$helper_pid" || rc=$?
+    fi
+    if [[ $finished == "$helper_pid" ]]; then
+        helper_pid=
+        die 'The Linux USB bridge exited while HTC was running.'
+    fi
+    runtime_pid=
+    return "$rc"
+}
+
+command=${1:---help}
+if [[ $# != 0 ]]; then shift; fi
+case "$command" in
+    prepare) prepare "$@" ;;
+    environment) environment_check ;;
+    probe) [[ $# == 0 ]] || die 'probe takes no arguments.'; probe ;;
+    hid)
+        [[ $# == 0 ]] || die 'hid takes no arguments.'
+        if [[ -f $state/bridge.lock ]] && ! flock -n "$state/bridge.lock" true; then require_session; fi
+        engine "$project/build/vpe-hid.exe"
+        ;;
+    status)
+        [[ $# == 0 ]] || die 'status takes no arguments.'
+        python3 "$project/scripts/device-status" "$prefix"
+        require_session
+        printf 'HTC launcher active in %s\n' "$prefix"
+        ;;
+    service) [[ $# == 0 && $shim == winusb-discovery.dll ]] || die 'Use option 3 in Start-Wine-Test.sh.'; run ;;
+    run) [[ $# == 0 ]] || die 'run takes no arguments.'; run ;;
+    stream)
+        [[ $shim == winusb-discovery.dll ]] || die 'Start the Wine test first.'
+        require_prepared
+        require_session
+        cd -- "$stream"
+        engine "$stream/vpe-stream.exe"
+        ;;
+    osc)
+        require_prepared
+        case ${1:-} in --self-test|--test-send) ;; *) require_session ;; esac
+        cd -- "$client"
+        if [[ ( ${1:-} == --verify || ${1:-} == --vrcft ) && ${VPE_HEADSET:-0} == 1 && -n ${VPE_PROTON:-} ]]; then
+            # This client needs the already-running HTC session, no Steam overlay.
+            engine_environment
+            exec "$VPE_PROTON" runinprefix "$client/vpe-osc.exe" "$@" 9>&-
+        fi
+        engine "$client/vpe-osc.exe" "$@"
+        ;;
+    exec) [[ $# -gt 0 ]] || die 'exec requires a Windows executable.'; engine "$@" ;;
+    check-session) require_session ;;
+    --help|-h|help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

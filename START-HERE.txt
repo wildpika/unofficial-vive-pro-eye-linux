@@ -1,0 +1,79 @@
+VIVE PRO EYE ON LINUX
+=====================
+
+Already calibrated with the earlier Proton build? Use the same Linux
+account and skip to step 3. Your saved profile stays in its original place.
+
+1. Prepare the computer once
+----------------------------
+This guide is for Arch Linux or EndeavourOS with an AMD graphics card.
+Use native Steam. In Steam Library, include Tools and install SteamVR and
+Proton 11.0. Check that the headset works in SteamVR before continuing.
+
+Extract the large .tar.gz file into Downloads. Open vive-pro-eye-linux.
+Keep the files together in a folder with no spaces or colons in its path.
+Right-click empty space and choose Open in Terminal. Paste with
+Ctrl+Shift+V and press Enter. On Arch with AMD Mesa, run this once.
+
+    sudo pacman -S --needed wine libusb msitools curl python diffutils util-linux opencl-mesa ocl-icd
+
+Your password may be invisible while you type. Run all tracking commands
+as your normal user. Never start Steam or these launchers with sudo.
+
+2. Set up HTC eye tracking
+--------------------------
+Close VRChat, VRCFaceTracking and any previous eye tracker. Start SteamVR,
+put on the headset and close the SteamVR dashboard. Run
+
+    bash Start-Setup.sh
+
+The first run downloads and verifies HTC's installer. Allow a few minutes.
+Read the HTC consent screen in the headset. Continue only if you agree.
+Follow the calibration targets with your eyes. The window can close when
+finished. Wait for the terminal prompt to come back before the next step.
+
+3. Check your eyes
+------------------
+Keep SteamVR running and both apps closed. Wear the headset and run
+
+    bash Start-Live-Test.sh
+
+Look left, right, up and down, then blink. The test waits up to 25 seconds
+for gaze after startup and then measures for 15 seconds. No extra VR window
+is expected. Check VPE-PROTON.txt for Local OSC gaze and eyelid counts.
+Both should be above zero. The tray icon alone cannot confirm live data.
+
+4. Play with ONE of these options
+--------------------------------
+A. For direct VRChat tracking, start SteamVR and run
+
+    bash Start-VRChat.sh
+
+Open VRChat. In the Action Menu, go to Options, OSC and enable OSC.
+Use an avatar with eye movement and eyelid support.
+
+B. For VRCFaceTracking, follow VRCFT-GUIDE.txt once to install the add-on
+in the app. Then start SteamVR and run
+
+    bash Start-VRCFT.sh
+
+Leave the terminal open while playing. Press Ctrl+C to stop the sender
+before switching modes. For future sessions repeat only step 4.
+
+Troubleshooting
+---------------
+* No Proton found? Install Proton 11.0 in the default Steam library or run
+  bash Start-Headset.sh and choose 2 to enter its path.
+* No OpenCL device? Check the AMD Mesa OpenCL driver. For a different GPU
+  try bash Start-Headset.sh and choose 4. This route is experimental.
+* USB access denied? Close SteamVR. From this folder, run these two lines
+  to grant the active desktop user access to the headset devices.
+
+    sudo install -m 0644 scripts/70-vpe-compat.rules /etc/udev/rules.d/70-vpe-compat.rules
+    sudo udevadm control --reload-rules
+
+  Reconnect the headset USB cable and restart SteamVR.
+* Zero samples? Stop other senders, wear the headset, close the dashboard
+  and repeat step 3. Review VPE-PROTON.txt and VPE-runs before sharing.
+  Keep raw logs and your profile private. The default profile lives in
+  ~/.local/state/vive-pro-eye-proton-test and contains calibration state.

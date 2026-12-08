@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Launch the original Unity calibration client in the SRanipal Proton prefix.
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage: bash scripts/calibration [--check] [--consent]
+
+Start native Linux SteamVR and keep "bash scripts/vpe run" active in another
+terminal. Use the same VPE_PROTON (absolute path to Proton's executable
+"proton" script), VPE_STATE_DIR and VPE_STEAM_DIR for both commands.
+
+--check   Verify staged files and the native OpenVR paths without launching.
+          This does not test headset connectivity or calibration.
+--consent Open HTC's own EyeEULA app if the consent prompt did not appear.
+--help    Show this message.
+
+VR_PATHREG_OVERRIDE selects a Linux openvrpaths.vrpath file.
+VR_OVERRIDE selects a Linux SteamVR directory, including on another drive.
+The launcher does not register a dashboard or edit the host OpenVR registry.
+HELP
+}
+
+die() { printf 'calibration: %s\n' "$*" >&2; exit 1; }
+check=0
+environment=0
+app=EyeCalibration
+folder=eye_calibration
+for option in "$@"; do
+    case $option in
+        --help|-h) usage; exit 0 ;;
+        --check) check=1 ;;
+        --runtime-path) check=2 ;;
+        --environment) environment=1 ;;
+        --consent) app=EyeEULA; folder=eye_eula ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+state=${VPE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/vive-pro-eye-compat}
+steam=${VPE_STEAM_DIR:-$HOME/.steam/steam}
+tool="$state/compatdata/pfx/drive_c/Program Files/VIVE/SRanipal/tools/$folder"
+[[ $state == /* ]] || die 'VPE_STATE_DIR must be an absolute path.'
+if [[ ${VPE_HEADSET:-0} == 1 && -z ${VPE_PROTON:-} ]]; then
+    [[ $state == */vive-pro-eye-wine-test ]] || die 'Wrong Wine profile.'
+    if (( environment )); then exec bash "$scripts/vpe" environment; fi
+    bash "$scripts/vpe" check-session
+    cd -- "$tool"
+    echo "Opening HTC $app under system Wine. If the headset stays blank, try the Proton option."
+    mkdir -p -- "$state/compatdata/pfx/drive_c/vpe-logs"
+    exec bash "$scripts/vpe" exec "$tool/$app.exe" -logFile "C:\\vpe-logs\\$app.log"
+fi
+[[ ${VPE_PROTON:-} == /* && -f $VPE_PROTON && -x $VPE_PROTON ]] ||
+    die 'Set VPE_PROTON to the absolute path of the executable proton script used by scripts/vpe run.'
+[[ $steam == /* && -d $steam ]] ||
+    die "Steam client directory missing: $steam. Set VPE_STEAM_DIR to its absolute path."
+files=("$app.exe" UnityPlayer.dll "${app}_Data/globalgamemanagers"
+       "${app}_Data/Managed/Assembly-CSharp.dll" "${app}_Data/Plugins/openvr_api.dll"
+       MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll)
+if [[ $app == EyeCalibration ]]; then files+=(EyeCalibration_Data/Plugins/SRanipal.dll); fi
+for file in "${files[@]}"; do
+    [[ -f $tool/$file && -r $tool/$file ]] ||
+        die "Missing calibration file: $tool/$file. Stage the full SRanipal installation first."
+done
+
+# Proton reads this registry even when VR_OVERRIDE is set. It translates the
+# host paths and installs its own Windows vrclient in the selected prefix.
+registry=${VR_PATHREG_OVERRIDE:-${XDG_CONFIG_HOME:-$HOME/.config}/openvr/openvrpaths.vrpath}
+[[ $registry == /* && -f $registry && -r $registry ]] ||
+    die "Missing Linux OpenVR registry: $registry. Start native SteamVR or set VR_PATHREG_OVERRIDE."
+command -v python3 >/dev/null || die 'python3 is required to read the OpenVR registry.'
+runtime=$(python3 - "$registry" "$steam" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+registry, steam = sys.argv[1:]
+try:
+    with open(registry, encoding="utf-8") as source:
+        paths = json.load(source)
+except (OSError, ValueError) as exc:
+    sys.exit(f"calibration: cannot read {registry}: {exc}")
+if not isinstance(paths, dict):
+    sys.exit(f"calibration: expected a JSON object in {registry}")
+override = os.environ.get("VR_OVERRIDE")
+if override:
+    candidates = [override]
+else:
+    # Registered paths also cover Steam libraries outside the client directory.
+    candidates = paths.get("runtime")
+    candidates = list(candidates) if isinstance(candidates, list) else []
+    candidates.append(os.path.join(steam, "steamapps/common/SteamVR"))
+for entry in candidates:
+    if not isinstance(entry, str) or not entry.startswith("/") or any(c in entry for c in "\r\n\0"):
+        continue
+    client = Path(entry) / "bin/linux64/vrclient.so"
+    if client.is_file() and os.access(client, os.R_OK):
+        print(entry)
+        break
+else:
+    sys.exit("calibration: cannot find bin/linux64/vrclient.so. Set VR_OVERRIDE to the native Linux SteamVR directory.")
+PY
+)
+if (( check == 2 )); then printf '%s\n' "$runtime"; exit 0; fi
+printf '%s: %s\nLinux SteamVR: %s\n' "$app" "$tool/$app.exe" "$runtime"
+if (( check )); then exit 0; fi
+[[ -r $scripts/vpe ]] || die "Missing companion runner: $scripts/vpe"
+export VR_PATHREG_OVERRIDE="$registry" VR_OVERRIDE="$runtime"
+if [[ ${VPE_HEADSET:-0} == 1 ]]; then
+    # Proton's Windows vrclient uses this Linux path to load vrclient.so.
+    export PROTON_VR_RUNTIME="$runtime"
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$runtime/bin/linux64"
+fi
+if (( environment )); then exec bash "$scripts/vpe" environment; fi
+bash "$scripts/vpe" check-session
+cd -- "$tool"
+if [[ ${VPE_HEADSET:-0} == 1 ]]; then
+    mkdir -p -- "$state/compatdata/pfx/drive_c/vpe-logs"
+    exec bash "$scripts/vpe" exec "$tool/$app.exe" -logFile "C:\\vpe-logs\\$app.log"
+fi
+exec bash "$scripts/vpe" exec "$tool/$app.exe"

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Drain the runtime's two output streams. Save only fixed event labels.
+Sample sysfs independently so a failed libusb probe is distinguishable from
+a device that disappeared from Linux. Times are receipt times, not device time.
+"""
+import os
+import selectors
+import sys
+import time
+from pathlib import Path
+from collections import Counter, deque
+
+def eyechip(folder=Path('/sys/bus/usb/devices')):
+    if not folder.is_dir():
+        return 'unknown'
+    for dev in folder.glob('*'):
+        if ':' in dev.name:
+            continue
+        try:
+            if ((dev/'idVendor').read_text().strip().lower() == '2104' and
+                    (dev/'idProduct').read_text().strip().lower() == '020f'):
+                return 'present'
+        except OSError:
+            continue
+    return 'absent'
+
+def classify(line):
+    if b'VPE system Wine OpenCL selected' in line: return 'host_wine_opencl'
+    if b'VPE Proton OpenCL enabled' in line: return 'proton_opencl_override'
+    if b'VPE OpenCL launcher unchanged' in line: return 'proton_unknown_launcher'
+    if b'USB bridge: authenticated EyeChip' in line:
+        if b'LIBUSB_ERROR_NO_DEVICE' in line: return 'bridge_missing'
+        if b'LIBUSB_ERROR_ACCESS' in line: return 'bridge_denied'
+        if b'LIBUSB_ERROR_BUSY' in line: return 'bridge_busy'
+        if b'LIBUSB_SUCCESS' in line: return 'bridge_open' if b' open:' in line else 'bridge_seen'
+    if b'Connected to platform module' in line: return 'client_connected'
+    if b'device_timesync' in line and b'ERROR' in line: return 'device_sync_error'
+    if b'prp_client_timesync' in line and b'ERROR' in line: return 'prp_sync_error'
+    if b'PRP_ERROR_ENUM_CONNECTION_FAILED' in line: return 'connection_failed'
+    if b'HTC runtime ready.' in line: return 'htc_ready'
+    if b'HTC did not detect eye tracking' in line: return 'htc_no_eye'
+    if b'A VPE launcher already owns' in line: return 'session_busy'
+    if b'HTC startup unconfirmed' in line: return 'startup_unconfirmed'
+    if b'USB bridge exited' in line: return 'bridge_stopped'
+    if b'err:module:import_dll' in line: return 'missing_dll'
+    if b'Unhandled exception' in line: return 'exception'
+    return None
+
+def main(dst):
+    start=time.monotonic()
+    counts=Counter()
+    timeline=deque(maxlen=32)
+    previous=None
+    next_scan=start
+    buf=b''
+    poll=selectors.DefaultSelector()
+    poll.register(0,selectors.EVENT_READ)
+    dirty=False
+    last_write=0
+    def add(key):
+        nonlocal dirty
+        if key:
+            counts[key]+=1
+            timeline.append('%.2fs %s' % (time.monotonic()-start,key))
+            dirty=True
+    while True:
+        now=time.monotonic()
+        if now>=next_scan:
+            current=eyechip()
+            if current!=previous:
+                add('linux_'+current)
+                previous=current
+            next_scan=now+0.25
+        eof=False
+        if poll.select(0.1):
+            chunk=os.read(0,65536)
+            eof=not chunk
+            lines=(buf+chunk).split(b'\n')
+            buf=lines.pop()[-8192:]
+            for line in lines: add(classify(line))
+            if eof: add(classify(buf))
+        if dirty and (eof or time.monotonic()-last_write>=0.2):
+            temp=dst.with_suffix('.tmp')
+            try:
+                temp.write_text('Runtime events '+' '.join(f'{k}={v}' for k,v in sorted(counts.items()))
+                                +'\n'+'\n'.join(timeline)+'\n')
+                os.replace(temp,dst)
+            except OSError:
+                # The launcher may have already cleaned up its private directory.
+                pass
+            dirty=False
+            last_write=time.monotonic()
+        if eof: break
+
+if __name__=='__main__': main(Path(sys.argv[1]))

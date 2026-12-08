@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Output numbers from the bounded preflight log, never full Wine diagnostics."""
+import re
+import sys
+from pathlib import Path
+base,runner,rc=sys.argv[1:]
+drive=Path(base)/'compatdata/pfx/drive_c'
+print('Preflight',runner,'exit='+str(int(rc)))
+try:
+    with (drive/'vpe-logs/environment.txt').open('rb') as src:
+        lines=src.read(2048).decode('ascii','replace').splitlines()
+except OSError:
+    lines=[]
+valid=[]
+for line in lines:
+    if re.fullmatch(r'Open(?:CL|VR)(?: (?:load_error|exports|rc|platforms|gpu|named_gpu|rusticl_gpu|proton_path|bridge_dll|overlay_error|host_pair|private_export|game_id|vr_state|extensions|hmd)=-?\d{1,10}){1,6}',line):
+        valid.append(line)
+        print(line)
+if not any(s.startswith('OpenCL ') for s in valid): print('OpenCL check incomplete')
+if not any('overlay_error=' in s for s in valid): print('OpenVR check incomplete')
+if runner=='proton':
+    reg=drive/'users/steamuser/AppData/Local/openvr/openvrpaths.vrpath'
+    print('Proton registry='+str(int(reg.is_file()))+' builtin_opencl='+str(int((drive/'windows/system32/opencl.dll').is_file())))

@@ -1,0 +1,17 @@
+{
+  "ModuleId": "5c09b530-7c55-4734-b391-12b3e8fcd61a",
+  "LastUpdated": "2026-12-08T20:00:00Z",
+  "Version": "2.0.0",
+  "IsLocal": true,
+  "Downloads": 0,
+  "Ratings": 0,
+  "Rating": 0,
+  "AuthorName": "VIVE Pro Eye Linux",
+  "ModuleName": "VIVE Pro Eye (Linux SRanipal bridge)",
+  "ModuleDescription": "Loads per-eye VIVE Pro Eye tracking from the Linux SRanipal bridge via local VPE1 datagrams.",
+  "UsageInstructions": "Use as your only eye module. Run bash Start-VRCFT.sh in the extracted folder. The default local port is 9100.",
+  "DownloadUrl": "",
+  "ModulePageUrl": "",
+  "DllFileName": "VpeBridgeModule.dll",
+  "FileHash": null
+}

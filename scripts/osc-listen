@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Decode the two eye-tracking OSC messages on localhost."""
+
+import argparse
+import json
+import math
+import socket
+import struct
+import sys
+import time
+
+
+GAZE = "/tracking/eye/LeftRightVec"
+LIDS = "/tracking/eye/EyesClosedAmount"
+TYPES = {GAZE: ",ffffff", LIDS: ",f"}
+
+
+def osc_string(packet, start):
+    end = packet.index(b"\0", start)
+    aligned = (end + 4) & ~3
+    if aligned > len(packet) or any(packet[end:aligned]):
+        raise ValueError("bad OSC string padding")
+    return packet[start:end].decode("ascii"), aligned
+
+
+def decode(packet):
+    address, offset = osc_string(packet, 0)
+    typetag, offset = osc_string(packet, offset)
+    if TYPES.get(address) != typetag:
+        raise ValueError("unexpected eye OSC address or type tags")
+    values = struct.unpack(">" + typetag[1:], packet[offset:])
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("non-finite eye value")
+    if address == LIDS and not 0 <= values[0] <= 1:
+        raise ValueError("eyelid closure outside 0..1")
+    if address == GAZE:
+        for xyz in (values[:3], values[3:]):
+            if not math.isclose(math.hypot(*xyz), 1, abs_tol=1e-4) or xyz[2] <= 0:
+                raise ValueError("expected a normalized forward gaze vector")
+    return address, values
+
+
+def listen(receiver, args):
+    deadline = None
+    counts = {GAZE: 0, LIDS: 0}
+    ranges = {}
+    receiver.settimeout(args.timeout)
+    while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            receiver.settimeout(remaining)
+        try:
+            packet, _ = receiver.recvfrom(1024)
+            address, values = decode(packet)
+        except socket.timeout:
+            if deadline is not None:
+                break
+            print("No further OSC packets arrived within the timeout.", file=sys.stderr)
+            return 1
+        except (ValueError, struct.error) as error:
+            print(f"Invalid eye OSC message ({error}).", file=sys.stderr)
+            return 1
+        counts[address] += 1
+        if args.summary_seconds is None:
+            print(json.dumps({"address": address, "values": values}), flush=True)
+            if sum(counts.values()) == args.count:
+                return 0
+            continue
+        if deadline is None:
+            deadline = time.monotonic() + args.summary_seconds
+            print("Receiving eye data. Look left, right, up and down, then blink.", file=sys.stderr, flush=True)
+        labels = ("left X", "left Y", "left Z", "right X", "right Y", "right Z") if address == GAZE else ("closed",)
+        for name, value in zip(labels, values):
+            low, high = ranges.get(name, (value, value))
+            ranges[name] = min(low, value), max(high, value)
+    print(f"Packets in {args.summary_seconds:g}s: gaze {counts[GAZE]}, eyelids {counts[LIDS]}.")
+    for name, (low, high) in ranges.items():
+        print(f"{name}: {low:.3f} to {high:.3f}")
+    if not all(counts.values()):
+        print("Missing gaze or eyelid messages.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=9100)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--count", type=int, default=10)
+    mode.add_argument("--summary-seconds", type=float, help="report ranges over this many seconds after the first packet")
+    parser.add_argument("--timeout", type=float, default=20)
+    args = parser.parse_args()
+    if not (1 <= args.port <= 65535 and args.count > 0 and 0 < args.timeout < math.inf):
+        parser.error("set a valid UDP port, positive count and positive timeout")
+    if args.summary_seconds is not None and not 0 < args.summary_seconds < math.inf:
+        parser.error("set a positive, finite summary interval")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", args.port))
+            print(f"Listening on 127.0.0.1:{args.port}", file=sys.stderr, flush=True)
+            return listen(receiver, args)
+    except (OSError, OverflowError) as error:
+        print(f"OSC receiver failed ({error}).", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

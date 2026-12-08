@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Check that the eye module is updating and monitor its input counters."""
+import os, re, shutil, signal, socket, subprocess, sys, time
+from pathlib import Path
+
+def query(port):
+    for _ in range(3):
+        try:
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+                sock.settimeout(.45)
+                sock.connect(('127.0.0.1',port))
+                sock.send(b'VPE1?')
+                answer=sock.recv(128)
+                if re.fullmatch(rb'VPE1( [0-9]{1,19}){3}',answer):
+                    return tuple(map(int,answer.split()[1:]))
+        except OSError:
+            time.sleep(.15)
+    return None
+
+def start_app():
+    home=Path.home()
+    roots=[home/'.steam/steam',home/'.local/share/Steam',home/'.steam/root']
+    if os.getenv('VPE_STEAM_DIR'): roots.insert(0,Path(os.environ['VPE_STEAM_DIR']))
+    libraries=set(roots)
+    for root in roots:
+        try: lines=(root/'steamapps/libraryfolders.vdf').read_text(errors='replace').splitlines()
+        except OSError: continue
+        for line in lines:
+            fields=line.split('"')
+            if len(fields)>=5 and fields[1]=='path' and fields[3].startswith('/'):
+                libraries.add(Path(fields[3]))
+    steam=shutil.which('steam')
+    if steam and any((root/'steamapps/appmanifest_3329480.acf').is_file() for root in libraries):
+        print('Asking Steam to open VRCFaceTracking. Waiting for the VPE module...',flush=True)
+        subprocess.Popen([steam,'-applaunch','3329480'],stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    else:
+        print('Open VRCFaceTracking now. Waiting up to 45 seconds for the VPE module...',flush=True)
+
+def main():
+    value=os.getenv('VPE_VRCFT_PORT','9100')
+    if not re.fullmatch('[0-9]{1,5}',value) or not 1024<=int(value)<=65535 or int(value) in (9000,9001):
+        sys.exit('Use a valid module port such as 9100. Ports 9000 and 9001 belong to VRChat.')
+    port=int(value)
+    current=query(port)
+    if current is None and sys.argv[1:]==['--connect']:
+        start_app()
+        end=time.monotonic()+45
+        while current is None and time.monotonic()<end:
+            time.sleep(.5)
+            current=query(port)
+    if current is None:
+        sys.exit('VRCFaceTracking did not answer. Close it, run bash Install-VRCFT.sh, reopen it and enable the VIVE Pro Eye Linux module as the only eye tracker. Then retry.')
+    print('VRCFaceTracking module connected on localhost port',port,flush=True)
+    if sys.argv[1:] in (['--check'],['--connect']): return 0
+    if sys.argv[1:]: return 2
+    report=Path('VPE-VRCFT.txt')
+    def publish(line):
+        print(line,flush=True)
+        tmp=report.with_suffix('.tmp')
+        tmp.write_text(line+'\n')
+        tmp.replace(report)
+    publish('Module connected. Waiting for fresh HTC frames.')
+    proc=subprocess.Popen(['bash',str(Path(__file__).with_name('vpe')),'osc','--vrcft',str(port)],
+                          stdin=subprocess.DEVNULL,start_new_session=True)
+    try:
+        prev=current
+        active=False
+        while proc.poll() is None:
+            time.sleep(3 if not active else 10)
+            current=query(port)
+            if current is None:
+                publish('Module stopped responding. Restart VRCFaceTracking or press Ctrl+C to stop.')
+                active=False
+                continue
+            delta=tuple(c-p if c>=p else c for c,p in zip(current,prev))
+            prev=current
+            active=delta[0]>0
+            publish(('VRCFT receiving' if active else 'Waiting for new samples')+
+                    f' | new frames={delta[0]} gaze={delta[1]} eyelids={delta[2]}')
+        return proc.returncode
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if proc.poll() is None:
+            for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid,sig)
+                    proc.wait(timeout=3)
+                    break
+                except ProcessLookupError: break
+                except subprocess.TimeoutExpired: continue
+
+if __name__=='__main__':
+    os.umask(0o077)
+    def stop(sig,frame): raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM,stop)
+    signal.signal(signal.SIGHUP,stop)
+    sys.exit(main())

@@ -1,0 +1,3 @@
+# Match only the Vive Pro Eye control interface and its Tobii EyeChip.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", ATTRS{idVendor}=="0bb4", ATTRS{idProduct}=="0309", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="2104", ATTR{idProduct}=="020f", TAG+="uaccess"

@@ -1,0 +1,11 @@
+LIBRARY winusb
+EXPORTS
+    WinUsb_Initialize=WinUsb_Initialize@8
+    WinUsb_Free=WinUsb_Free@4
+    WinUsb_ReadPipe=WinUsb_ReadPipe@24
+    WinUsb_WritePipe=WinUsb_WritePipe@24
+    WinUsb_ControlTransfer=WinUsb_ControlTransfer@28
+    WinUsb_QueryInterfaceSettings=WinUsb_QueryInterfaceSettings@12
+    WinUsb_GetDescriptor=WinUsb_GetDescriptor@28
+    WinUsb_SetPipePolicy=WinUsb_SetPipePolicy@20
+    WinUsb_GetOverlappedResult=WinUsb_GetOverlappedResult@16
